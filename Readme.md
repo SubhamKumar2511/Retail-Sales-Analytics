@@ -1,12 +1,13 @@
 # Retail Sales Analytics Dashboard
 
-A Streamlit dashboard for analyzing quarterly retail sales tax data by county and city. The app includes interactive filters, KPI summary cards, line/bar/pie charts, and a searchable data table.
+A Streamlit dashboard for analyzing quarterly retail sales tax data by county and city. The app includes interactive filters, KPI summary cards, line/bar/pie charts, a searchable data table, and a Linear Regression model for predicting taxable sales.
 
 ## Features
 
 - Interactive sidebar filters for year, county, city, and search terms
 - KPI cards for total sales, average sales, top region, and total tax
 - Sales charts by year, county, quarter, and city
+- Linear Regression model with an actual-vs-predicted view and a prediction form
 - Searchable data table with sorting and filtering
 - Glassmorphism-style dark UI with hover animations
 
@@ -16,6 +17,7 @@ A Streamlit dashboard for analyzing quarterly retail sales tax data by county an
 - Streamlit
 - Pandas
 - Plotly
+- scikit-learn
 
 Install dependencies with:
 

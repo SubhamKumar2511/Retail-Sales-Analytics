@@ -3,11 +3,19 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 from streamlit.runtime.scriptrunner import get_script_run_ctx
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 
 
 DATA_PATH = Path(r"C:\Users\lenovo\Downloads\Quarterly_Retail_Sales_Tax_Data_by_County_and_City.csv")
@@ -26,6 +34,115 @@ def load_data(path: Path) -> pd.DataFrame:
 
 def to_numeric(series: pd.Series) -> pd.Series:
 	return pd.to_numeric(series, errors="coerce").fillna(0)
+
+
+def make_one_hot_encoder() -> OneHotEncoder:
+	try:
+		return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+	except TypeError:
+		return OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+
+def get_model_columns(df: pd.DataFrame) -> tuple[list[str], list[str]]:
+	numeric_candidates = ["Year", "Number of Returns"]
+	categorical_candidates = ["County", "City", "Quarter"]
+	numeric_features = [column for column in numeric_candidates if column in df.columns]
+	categorical_features = [column for column in categorical_candidates if column in df.columns]
+	return numeric_features, categorical_features
+
+
+@st.cache_resource(show_spinner=False)
+def train_sales_model(df: pd.DataFrame):
+	target_column = "Taxable Sales"
+	numeric_features, categorical_features = get_model_columns(df)
+	feature_columns = numeric_features + categorical_features
+
+	if not feature_columns:
+		raise ValueError("No model features are available in the dataset.")
+
+	model_df = df[feature_columns + [target_column]].copy()
+	model_df[target_column] = to_numeric(model_df[target_column])
+	for column in numeric_features:
+		model_df[column] = to_numeric(model_df[column])
+	for column in categorical_features:
+		model_df[column] = model_df[column].fillna("Unknown").astype(str)
+
+	model_df = model_df.dropna(subset=[target_column])
+	if len(model_df) < 8 or model_df[target_column].nunique() < 2:
+		raise ValueError("Not enough data to train a sales prediction model.")
+
+	X = model_df[feature_columns]
+	y = model_df[target_column]
+	X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+	preprocessor = ColumnTransformer(
+		transformers=[
+			("num", Pipeline([("imputer", SimpleImputer(strategy="median"))]), numeric_features),
+			(
+				"cat",
+				Pipeline(
+					[
+						("imputer", SimpleImputer(strategy="most_frequent")),
+						("encoder", make_one_hot_encoder()),
+					]
+				),
+				categorical_features,
+			),
+		],
+	)
+
+	model = Pipeline(
+		steps=[
+			("preprocessor", preprocessor),
+			("regressor", LinearRegression()),
+		]
+	)
+	model.fit(X_train, y_train)
+	predictions = model.predict(X_test)
+
+	metrics = {
+		"mae": float(mean_absolute_error(y_test, predictions)),
+		"rmse": float(mean_squared_error(y_test, predictions) ** 0.5),
+		"r2": float(r2_score(y_test, predictions)),
+		"train_rows": int(len(X_train)),
+		"test_rows": int(len(X_test)),
+		"feature_count": int(len(feature_columns)),
+	}
+
+	comparison = pd.DataFrame(
+		{
+			"Actual Sales": y_test.to_numpy(),
+			"Predicted Sales": predictions,
+		}
+	)
+
+	try:
+		feature_names = model.named_steps["preprocessor"].get_feature_names_out()
+		coefficients = pd.DataFrame(
+			{
+				"Feature": feature_names,
+				"Coefficient": model.named_steps["regressor"].coef_,
+			}
+		).assign(AbsCoefficient=lambda frame: frame["Coefficient"].abs())
+		coefficients = coefficients.sort_values("AbsCoefficient", ascending=False).drop(columns=["AbsCoefficient"])
+	except Exception:
+		coefficients = pd.DataFrame()
+
+	return model, metrics, comparison, coefficients, feature_columns, numeric_features, categorical_features
+
+
+def build_prediction_row(
+	feature_columns: list[str],
+	numeric_features: list[str],
+	values: dict[str, Any],
+) -> pd.DataFrame:
+	row: dict[str, Any] = {}
+	for column in feature_columns:
+		if column in numeric_features:
+			row[column] = float(values.get(column, 0))
+		else:
+			row[column] = str(values.get(column, "Unknown"))
+	return pd.DataFrame([row], columns=feature_columns)
 
 
 def add_glass_css() -> None:
@@ -493,7 +610,7 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
 
 	for column in ["Quarter", "Quarter Ending", "County", "City", "County Primary Point"]:
 		if column in df.columns:
-			df[column] = df[column].astype(str).fillna("Unknown")
+			df[column] = df[column].fillna("Unknown").astype(str)
 
 	return df
 
@@ -693,6 +810,83 @@ def main() -> None:
 		fig_city.update_traces(line_width=3)
 		st.plotly_chart(fig_city, width="stretch")
 
+	st.markdown("<div class='section-title'>Linear Regression Model</div>", unsafe_allow_html=True)
+	try:
+		model, model_metrics, comparison, coefficients, feature_columns, numeric_features, categorical_features = train_sales_model(df)
+		st.caption("The model is trained on the full cleaned dataset using Year and available location fields.")
+
+		ml_metrics_col1, ml_metrics_col2, ml_metrics_col3 = st.columns(3)
+		with ml_metrics_col1:
+			st.metric("MAE", format_money(model_metrics["mae"]), "Average absolute error")
+		with ml_metrics_col2:
+			st.metric("RMSE", format_money(model_metrics["rmse"]), "Typical prediction error")
+		with ml_metrics_col3:
+			st.metric("R2 Score", f"{model_metrics['r2']:.3f}", f"{model_metrics['train_rows']:,} train / {model_metrics['test_rows']:,} test")
+
+		ml_col1, ml_col2 = st.columns((1.15, 0.85))
+		with ml_col1:
+			if not comparison.empty:
+				max_value = float(max(comparison["Actual Sales"].max(), comparison["Predicted Sales"].max()))
+				fig_ml = px.scatter(
+					comparison,
+					x="Actual Sales",
+					y="Predicted Sales",
+					title="Actual vs Predicted Sales",
+					template="plotly_dark",
+					opacity=0.78,
+				)
+				fig_ml.add_shape(
+					type="line",
+					x0=0,
+					y0=0,
+					x1=max_value,
+					y1=max_value,
+					line=dict(color="#34d399", dash="dash", width=2),
+				)
+				fig_ml = make_plot(fig_ml)
+				st.plotly_chart(fig_ml, width="stretch")
+
+			if not coefficients.empty:
+				st.markdown("**Top model coefficients**")
+				st.dataframe(coefficients.head(10), width="stretch", hide_index=True)
+
+		with ml_col2:
+			with st.form("sales_prediction_form"):
+				prediction_values: dict[str, object] = {}
+				if "Year" in feature_columns:
+					default_year = int(selected_years[0]) if selected_years else year_options[0]
+					prediction_values["Year"] = st.selectbox("Year", year_options, index=year_options.index(default_year))
+				if "Number of Returns" in feature_columns:
+					default_returns = float(filtered["Number of Returns"].median()) if "Number of Returns" in filtered.columns else 0.0
+					prediction_values["Number of Returns"] = st.number_input(
+						"Number of Returns",
+						min_value=0.0,
+						value=max(0.0, default_returns),
+						step=1.0,
+					)
+				if "County" in feature_columns:
+					default_county = selected_counties[0] if selected_counties else county_options[0]
+					prediction_values["County"] = st.selectbox("County", county_options, index=county_options.index(default_county))
+				if "City" in feature_columns:
+					default_city = selected_cities[0] if selected_cities else city_options[0]
+					prediction_values["City"] = st.selectbox("City", city_options, index=city_options.index(default_city))
+				if "Quarter" in feature_columns:
+					quarter_options = sorted(df["Quarter"].dropna().astype(str).unique().tolist()) if "Quarter" in df.columns else ["Unknown"]
+					default_quarter = quarter_options[0]
+					prediction_values["Quarter"] = st.selectbox("Quarter", quarter_options, index=quarter_options.index(default_quarter))
+
+				submit_prediction = st.form_submit_button("Predict taxable sales")
+
+			if submit_prediction:
+				prediction_row = build_prediction_row(feature_columns, numeric_features, prediction_values)
+				predicted_sales = float(model.predict(prediction_row)[0])
+				st.success(f"Predicted taxable sales: {format_money(predicted_sales)}")
+				st.caption("This is a baseline linear regression model for the CA2 requirement.")
+
+		st.caption(f"Model uses {model_metrics['feature_count']} feature(s): {', '.join(feature_columns)}")
+	except ValueError as exc:
+		st.warning(str(exc))
+
 	st.markdown("<div class='section-title'>Searchable Table</div>", unsafe_allow_html=True)
 	display_columns = [col for col in ["Fiscal Year", "Year", "Quarter", "County", "City", "Number of Returns", "Taxable Sales", "Computed Tax", "Percent of Tax"] if col in filtered.columns]
 	table_df = filtered[display_columns].copy()
@@ -712,7 +906,7 @@ def main() -> None:
 
 def launch_streamlit_app() -> None:
 	script_path = Path(__file__).resolve()
-	subprocess.run([sys.executable, "-m", "streamlit", "run", str(script_path)])
+	subprocess.Popen([sys.executable, "-m", "streamlit", "run", str(script_path)])
 
 
 if __name__ == "__main__":
